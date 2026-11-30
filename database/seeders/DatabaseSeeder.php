@@ -3,17 +3,23 @@
 namespace Database\Seeders;
 
 use App\Models\User;
+use Illuminate\Database\Console\Seeds\WithoutModelEvents;
 use Illuminate\Database\Seeder;
 
 class DatabaseSeeder extends Seeder
 {
+    use WithoutModelEvents;
+
+    /**
+     * Seed the application's database.
+     */
     public function run(): void
     {
-        // Akun demo (password: password)
-        User::create(['name' => 'Admin Toko', 'email' => 'admin@toko.test', 'password' => 'password', 'role' => 'admin', 'phone' => '081200000001']);
-        User::create(['name' => 'Dhiya Kasir', 'email' => 'kasir@toko.test', 'password' => 'password', 'role' => 'kasir', 'phone' => '081200000002']);
-        User::create(['name' => 'Resta Pembeli', 'email' => 'pembeli@toko.test', 'password' => 'password', 'role' => 'pembeli', 'phone' => '081200000003']);
+        // User::factory(10)->create();
 
-        // Data kategori & buku sengaja dikosongkan; isi sendiri melalui menu Admin.
+        User::factory()->create([
+            'name' => 'Test User',
+            'email' => 'test@example.com',
+        ]);
     }
 }
