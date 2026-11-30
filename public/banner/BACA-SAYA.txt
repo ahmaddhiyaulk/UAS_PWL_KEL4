@@ -1,0 +1,3 @@
+Taruh gambar banner promosi di folder ini (jpg/png/webp, rekomendasi 1200 x 400 px).
+Banner tampil di halaman katalog sesuai urutan nama file (1-promo.jpg, 2-promo.jpg, ...).
+Jika folder tanpa gambar, yang tampil adalah ruang banner kosong.
