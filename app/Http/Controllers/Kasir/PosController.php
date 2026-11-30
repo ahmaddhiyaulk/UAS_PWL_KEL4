@@ -4,121 +4,259 @@ namespace App\Http\Controllers\Kasir;
 
 use App\Http\Controllers\Controller;
 use App\Models\Book;
+use App\Models\Category;
 use App\Models\Transaction;
-use App\Services\CartService;
-use App\Services\CheckoutService;
+use App\Models\TransactionItem;
 use Illuminate\Http\Request;
-use RuntimeException;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 class PosController extends Controller
 {
-    private function cart(): CartService { return new CartService('kasir'); }
-
     public function index(Request $request)
     {
-        $cart = $this->cart();
+        $categories = Category::orderBy('name')->get();
 
-        return view('kasir.pos', [
-            'books' => Book::search($request->q)->where('stock', '>', 0)->orderBy('title')->limit(12)->get(),
-            'items' => $cart->items(),
-            'total' => $cart->total(),
-        ]);
-    }
+        $booksQuery = Book::with('category')->where('stock', '>', 0);
 
-    public function add(Request $request)
-    {
-        $data = $request->validate(['book_id' => 'required|exists:books,id', 'qty' => 'required|integer|min:1']);
-        $book = Book::findOrFail($data['book_id']);
-        $want = $this->cart()->qty($book->id) + $data['qty'];
-
-        if ($want > $book->stock) {
-            return back()->with('error', "Stok \"{$book->title}\" hanya {$book->stock}.");
+        if ($request->filled('category_id')) {
+            $booksQuery->where('category_id', $request->category_id);
         }
-        $this->cart()->add($book->id, $data['qty']);
 
-        return back()->with('success', "\"{$book->title}\" ditambahkan.");
-    }
-
-    public function update(Request $request, Book $book)
-    {
-        $qty = (int) $request->validate(['qty' => 'required|integer|min:0'])['qty'];
-        if ($qty > $book->stock) {
-            return back()->with('error', "Stok \"{$book->title}\" hanya {$book->stock}.");
+        if ($request->filled('search')) {
+            $search = $request->search;
+            $booksQuery->where(function ($q) use ($search) {
+                $q->where('title', 'like', "%{$search}%")
+                  ->orWhere('author', 'like', "%{$search}%")
+                  ->orWhere('isbn', 'like', "%{$search}%");
+            });
         }
-        $this->cart()->set($book->id, $qty);
 
-        return back();
+        $books = $booksQuery->orderBy('title')->get();
+
+        $cart = session()->get('pos_cart', []);
+        $subtotal = collect($cart)->sum(fn ($item) => $item['price'] * $item['qty']);
+
+        return view('kasir.pos', compact('categories', 'books', 'cart', 'subtotal'));
     }
 
-    public function remove(Book $book)
+    public function addToCart(Request $request)
     {
-        $this->cart()->remove($book->id);
-
-        return back();
-    }
-
-    public function checkout(Request $request, CheckoutService $service)
-    {
-        $cart = $this->cart();
-        $total = $cart->total();
-        $data = $request->validate([
-            'payment_method' => 'required|in:cash,midtrans',
-            'customer_name' => 'nullable|string|max:100',
-            'paid_amount' => 'required_if:payment_method,cash|nullable|integer|min:0',
+        $request->validate([
+            'book_id' => 'required|exists:books,id',
+            'qty'     => 'nullable|integer|min:1',
         ]);
 
-        if ($data['payment_method'] === 'cash' && (int) $data['paid_amount'] < $total) {
-            return back()->withInput()->with('error', 'Uang pembayaran kurang dari total belanja.');
+        $book = Book::findOrFail($request->book_id);
+        $qtyToAdd = $request->input('qty', 1);
+
+        if ($book->stock < $qtyToAdd) {
+            return back()->with('error', "Stok buku \"{$book->title}\" tidak mencukupi (sisa {$book->stock}).");
         }
 
-        $isCash = $data['payment_method'] === 'cash';
+        $cart = session()->get('pos_cart', []);
+
+        if (isset($cart[$book->id])) {
+            $newQty = $cart[$book->id]['qty'] + $qtyToAdd;
+            if ($newQty > $book->stock) {
+                return back()->with('error', "Jumlah melebihi stok tersedia ({$book->stock}).");
+            }
+            $cart[$book->id]['qty'] = $newQty;
+        } else {
+            $cart[$book->id] = [
+                'book_id' => $book->id,
+                'title'   => $book->title,
+                'author'  => $book->author,
+                'price'   => (float) $book->price,
+                'qty'     => $qtyToAdd,
+                'stock'   => (int) $book->stock,
+            ];
+        }
+
+        session()->put('pos_cart', $cart);
+
+        return back()->with('success', "\"{$book->title}\" ditambahkan ke keranjang kasir.");
+    }
+
+    public function updateCart(Request $request, $bookId)
+    {
+        $request->validate([
+            'qty' => 'required|integer|min:1',
+        ]);
+
+        $cart = session()->get('pos_cart', []);
+        if (!isset($cart[$bookId])) {
+            return back()->with('error', 'Item tidak ditemukan di keranjang.');
+        }
+
+        $book = Book::findOrFail($bookId);
+        if ($request->qty > $book->stock) {
+            return back()->with('error', "Stok maksimal untuk buku ini adalah {$book->stock}.");
+        }
+
+        $cart[$bookId]['qty'] = $request->qty;
+        session()->put('pos_cart', $cart);
+
+        return back()->with('success', 'Jumlah item diperbarui.');
+    }
+
+    public function removeFromCart($bookId)
+    {
+        $cart = session()->get('pos_cart', []);
+        if (isset($cart[$bookId])) {
+            unset($cart[$bookId]);
+            session()->put('pos_cart', $cart);
+        }
+
+        return back()->with('success', 'Item dihapus dari keranjang.');
+    }
+
+    public function clearCart()
+    {
+        session()->forget('pos_cart');
+        return back()->with('success', 'Keranjang kasir dikosongkan.');
+    }
+
+    public function checkout(Request $request)
+    {
+        $request->validate([
+            'customer_name'  => 'nullable|string|max:120',
+            'payment_method' => 'required|in:cash,qris,transfer',
+            'paid_amount'    => 'required|numeric|min:0',
+            'discount'       => 'nullable|numeric|min:0',
+            'notes'          => 'nullable|string|max:500',
+        ]);
+
+        $cart = session()->get('pos_cart', []);
+        if (empty($cart)) {
+            return back()->with('error', 'Keranjang kasir masih kosong.');
+        }
+
+        $subtotal = collect($cart)->sum(fn ($item) => $item['price'] * $item['qty']);
+        $discount = min((float) $request->input('discount', 0), $subtotal);
+        $totalAmount = max(0, $subtotal - $discount);
+        $paidAmount = (float) $request->paid_amount;
+
+        if ($request->payment_method === 'cash' && $paidAmount < $totalAmount) {
+            return back()->with('error', 'Nominal uang bayar kurang dari total transaksi.');
+        }
+
+        $changeAmount = max(0, $paidAmount - $totalAmount);
 
         try {
-            $trx = $service->create($cart->raw(), [
-                'cashier_id' => $request->user()->id,
-                'channel' => 'kasir',
-                'customer_name' => $data['customer_name'] ?? null,
-                'payment_method' => $data['payment_method'],
-                'payment_status' => $isCash ? 'paid' : 'pending',
-                'order_status' => $isCash ? 'selesai' : 'menunggu_pembayaran',
-                'paid_amount' => $isCash ? (int) $data['paid_amount'] : 0,
-                'paid_at' => $isCash ? now() : null,
-            ]);
-        } catch (RuntimeException $e) {
-            return back()->with('error', $e->getMessage());
+            $transaction = DB::transaction(function () use ($request, $cart, $totalAmount, $paidAmount, $changeAmount) {
+                $invoiceCode = 'INV-POS-' . now()->format('YmdHis') . '-' . strtoupper(Str::random(4));
+
+                $trx = Transaction::create([
+                    'code'           => $invoiceCode,
+                    'user_id'        => Auth::id(),
+                    'customer_name'  => $request->filled('customer_name') ? $request->customer_name : 'Pelanggan Umum',
+                    'total_amount'   => $totalAmount,
+                    'paid_amount'    => $paidAmount,
+                    'change_amount'  => $changeAmount,
+                    'payment_method' => $request->payment_method,
+                    'status'         => 'paid',
+                    'channel'        => 'pos',
+                    'notes'          => $request->notes,
+                ]);
+
+                foreach ($cart as $item) {
+                    $book = Book::lockForUpdate()->findOrFail($item['book_id']);
+
+                    if ($book->stock < $item['qty']) {
+                        throw new \RuntimeException("Stok \"{$book->title}\" tidak mencukupi.");
+                    }
+
+                    $lineSubtotal = $item['price'] * $item['qty'];
+
+                    TransactionItem::create([
+                        'transaction_id' => $trx->id,
+                        'book_id'        => $book->id,
+                        'quantity'       => $item['qty'],
+                        'price'          => $item['price'],
+                        'subtotal'       => $lineSubtotal,
+                    ]);
+
+                    $book->decrement('stock', $item['qty']);
+                }
+
+                return $trx;
+            });
+
+            session()->forget('pos_cart');
+
+            return redirect()
+                ->route('transactions.nota', $transaction->id)
+                ->with('success', 'Transaksi POS berhasil disimpan.');
+        } catch (\Throwable $e) {
+            return back()->with('error', 'Gagal memproses transaksi: ' . $e->getMessage());
+        }
+    }
+
+    public function orders(Request $request)
+    {
+        $status = $request->get('status', 'pending');
+
+        $orders = Transaction::with(['items.book', 'user'])
+            ->when($status !== 'all', fn ($q) => $q->where('status', $status))
+            ->latest()
+            ->paginate(15);
+
+        return view('kasir.orders', compact('orders', 'status'));
+    }
+
+    public function confirmOrder($id)
+    {
+        $transaction = Transaction::with('items.book')->findOrFail($id);
+
+        if ($transaction->status === 'paid') {
+            return redirect()->route('transactions.nota', $transaction->id)
+                ->with('info', 'Pesanan sudah berstatus lunas.');
         }
 
-        $cart->clear();
+        DB::transaction(function () use ($transaction) {
+            foreach ($transaction->items as $item) {
+                if ($item->book) {
+                    $item->book->decrement('stock', $item->quantity);
+                }
+            }
 
-        return $isCash
-            ? redirect()->route('nota.show', $trx)->with('success', 'Transaksi berhasil disimpan.')
-            : redirect()->route('payment.show', $trx);
+            $transaction->update([
+                'status'      => 'paid',
+                'paid_amount' => $transaction->paid_amount ?: $transaction->total_amount,
+            ]);
+        });
+
+        return redirect()
+            ->route('transactions.nota', $transaction->id)
+            ->with('success', 'Pesanan berhasil dikonfirmasi dan stok telah diperbarui.');
     }
 
     public function history(Request $request)
     {
-        $transactions = Transaction::where('cashier_id', $request->user()->id)
-            ->when($request->date, fn ($q, $d) => $q->whereDate('created_at', $d))
-            ->latest()->paginate(15)->withQueryString();
+        $query = Transaction::with(['items.book', 'user'])
+            ->where('status', 'paid');
 
-        return view('kasir.history', compact('transactions'));
-    }
+        if ($request->filled('date')) {
+            $query->whereDate('created_at', $request->date);
+        }
 
-    /** Pesanan online (pembeli) yang perlu disiapkan / diambil. */
-    public function orders()
-    {
-        $orders = Transaction::with(['buyer', 'items'])->where('channel', 'online')
-            ->latest()->paginate(15);
+        if ($request->filled('payment_method')) {
+            $query->where('payment_method', $request->payment_method);
+        }
 
-        return view('kasir.orders', compact('orders'));
-    }
+        if ($request->filled('search')) {
+            $search = $request->search;
+            $query->where(function ($q) use ($search) {
+                $q->where('code', 'like', "%{$search}%")
+                  ->orWhere('customer_name', 'like', "%{$search}%");
+            });
+        }
 
-    public function updateOrder(Request $request, Transaction $transaction)
-    {
-        abort_unless($transaction->channel === 'online' && $transaction->payment_status === 'paid', 404);
-        $data = $request->validate(['order_status' => 'required|in:diproses,siap_diambil,selesai']);
-        $transaction->update($data);
+        $transactions = $query->latest()->paginate(15);
+        $totalOmzet = (clone $query)->sum('total_amount');
 
-        return back()->with('success', 'Status pesanan diperbarui.');
+        return view('kasir.history', compact('transactions', 'totalOmzet'));
     }
 }
